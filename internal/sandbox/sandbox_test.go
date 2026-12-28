@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -516,7 +517,7 @@ func TestSessionBuildsRunsAndRemovesImage(t *testing.T) {
 	}
 }
 
-func TestSessionRemovesImageOnBuildFailure(t *testing.T) {
+func TestSessionRecordsBuildFailureAsFailsResult(t *testing.T) {
 	fake := &fakeRunner{buildErr: errors.New("build failed")}
 	work := t.TempDir()
 	session := Session{
@@ -528,14 +529,167 @@ func TestSessionRemovesImageOnBuildFailure(t *testing.T) {
 		RunID:    "deadbeef",
 		StubPath: "/tmp/tryfirst-stub",
 	}
-	if _, err := session.Execute(context.Background()); err == nil {
-		t.Fatal("expected the build error")
+	result, err := session.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("build failure must be a run result, not an error: %v", err)
+	}
+	if result.ExitCode == 0 || result.Stdout != "" || !strings.Contains(result.Stderr, "build failed") {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.TimedOut {
+		t.Fatal("build failure must not be marked as a timeout")
 	}
 	if len(fake.removals) != 1 || fake.removals[0] != "tryfirst-run:deadbeef" {
 		t.Fatalf("image was not cleaned up after a failed build: %v", fake.removals)
 	}
 	if len(fake.runs) != 0 {
 		t.Fatalf("no container may start after a failed build: %+v", fake.runs)
+	}
+}
+
+func TestSessionBuildErrorCarriesExitCodeAndStderr(t *testing.T) {
+	fake := &fakeRunner{buildErr: &BuildError{Ref: "tryfirst-run:x", ExitCode: 7, Stderr: "ERROR: failed to solve"}}
+	session := Session{
+		Runner:   fake,
+		Plan:     runnablePlan(),
+		WorkDir:  t.TempDir(),
+		ImageRef: "tryfirst-run:x",
+		Network:  "none",
+		RunID:    "deadbeef",
+		StubPath: "/tmp/tryfirst-stub",
+	}
+	result, err := session.Execute(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 7 || result.Stderr != "ERROR: failed to solve" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+// fakeDocker writes a shell shim that records every invocation in a log file.
+func fakeDocker(t *testing.T, script string) (*DockerRunner, string) {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls.log")
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n%s\n", log, script)
+	path := filepath.Join(dir, "docker")
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &DockerRunner{Binary: path}, log
+}
+
+func readCalls(t *testing.T, log string) string {
+	t.Helper()
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestRunContainerTimeoutKillsAndRemovesContainer(t *testing.T) {
+	runner, log := fakeDocker(t, `if [ "$1" = "run" ]; then exec sleep 5; fi`)
+	spec := RunSpec{Name: "tryfirst-timeout", Image: "img", Network: "none", Command: []string{"sleep"}, Timeout: 100 * time.Millisecond}
+	result, err := runner.RunContainer(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 124 || !result.TimedOut {
+		t.Fatalf("result = %+v", result)
+	}
+	calls := readCalls(t, log)
+	for _, want := range []string{"kill tryfirst-timeout", "rm -f tryfirst-timeout"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("teardown missing %q:\n%s", want, calls)
+		}
+	}
+}
+
+func TestRunContainerInterruptTearsDownAndErrors(t *testing.T) {
+	runner, log := fakeDocker(t, `if [ "$1" = "run" ]; then exec sleep 5; fi`)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	spec := RunSpec{Name: "tryfirst-abort", Image: "img", Network: "none", Command: []string{"sleep"}, Timeout: 5 * time.Second}
+	if _, err := runner.RunContainer(ctx, spec); err == nil {
+		t.Fatal("an interrupted run must return an error, not a verdict")
+	}
+	calls := readCalls(t, log)
+	for _, want := range []string{"kill tryfirst-abort", "rm -f tryfirst-abort"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("teardown missing %q:\n%s", want, calls)
+		}
+	}
+}
+
+func TestRunContainerGateStopIsExit124Outcome(t *testing.T) {
+	runner, log := fakeDocker(t, `if [ "$1" = "run" ]; then exec sleep 5; fi`)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel(ErrRunStopped)
+	}()
+	spec := RunSpec{Name: "tryfirst-gate", Image: "img", Network: "bridge", Command: []string{"sleep"}, Timeout: 5 * time.Second}
+	result, err := runner.RunContainer(ctx, spec)
+	if err != nil {
+		t.Fatalf("a gate stop is a run outcome, not an error: %v", err)
+	}
+	if result.ExitCode != 124 || result.TimedOut {
+		t.Fatalf("result = %+v", result)
+	}
+	calls := readCalls(t, log)
+	for _, want := range []string{"kill tryfirst-gate", "rm -f tryfirst-gate"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("teardown missing %q:\n%s", want, calls)
+		}
+	}
+}
+
+func TestRunContainerDockerExit125IsError(t *testing.T) {
+	runner, _ := fakeDocker(t, `if [ "$1" = "run" ]; then echo "docker: Error response from daemon: failed to create task for container" >&2; exit 125; fi`)
+	spec := RunSpec{Name: "tryfirst-broken", Image: "img", Network: "none", Command: []string{"true"}, Timeout: time.Second}
+	_, err := runner.RunContainer(context.Background(), spec)
+	if err == nil || !strings.Contains(err.Error(), "docker: Error response from daemon") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunContainerDockerStderrPrefixIsError(t *testing.T) {
+	runner, _ := fakeDocker(t, `if [ "$1" = "run" ]; then echo "docker: something broke" >&2; exit 1; fi`)
+	spec := RunSpec{Name: "tryfirst-broken", Image: "img", Network: "none", Command: []string{"true"}, Timeout: time.Second}
+	if _, err := runner.RunContainer(context.Background(), spec); err == nil {
+		t.Fatal("stderr prefixed with docker: must be a tool error")
+	}
+}
+
+func TestRunContainerDemoExitCodeIsAResult(t *testing.T) {
+	runner, log := fakeDocker(t, `if [ "$1" = "run" ]; then echo "demo ok"; echo "demo err" >&2; exit 7; fi`)
+	spec := RunSpec{Name: "tryfirst-demo", Image: "img", Network: "none", Command: []string{"true"}, Timeout: time.Second}
+	result, err := runner.RunContainer(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 7 || result.Stdout != "demo ok\n" || result.Stderr != "demo err\n" || result.TimedOut {
+		t.Fatalf("result = %+v", result)
+	}
+	if strings.Contains(readCalls(t, log), "kill tryfirst-demo") {
+		t.Fatal("a normal demo exit must not tear down by name")
+	}
+}
+
+func TestBuildImageFailureIsBuildError(t *testing.T) {
+	runner, _ := fakeDocker(t, `if [ "$1" = "build" ]; then echo "ERROR: failed to solve: pip install . failed: exit code 1" >&2; exit 1; fi`)
+	err := runner.BuildImage(context.Background(), BuildSpec{Ref: "tryfirst-run:x", ContextDir: "/tmp/repo", DockerfilePath: "/tmp/repo/Dockerfile"})
+	var buildErr *BuildError
+	if !errors.As(err, &buildErr) {
+		t.Fatalf("err = %T %v", err, err)
+	}
+	if buildErr.ExitCode != 1 || !strings.Contains(buildErr.Stderr, "ERROR: failed to solve") {
+		t.Fatalf("buildErr = %+v", buildErr)
 	}
 }
 

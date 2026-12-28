@@ -4,11 +4,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/SuperMarioYL/tryfirst/internal/gate"
 	"github.com/SuperMarioYL/tryfirst/internal/plan"
@@ -385,5 +390,355 @@ func TestNewRunIDIsEightHexCharsAndUnique(t *testing.T) {
 			t.Fatalf("run id %q repeated", id)
 		}
 		seen[id] = true
+	}
+}
+
+// fakeDockerOnPath installs a docker shim for the CLI and a prebuilt stub so
+// tests never need a Docker daemon or the Go cross-build toolchain.
+func fakeDockerOnPath(t *testing.T) string {
+	t.Helper()
+	binDir := t.TempDir()
+	callLog := filepath.Join(binDir, "docker.log")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> '%s'
+case "$1" in
+version)
+  case "$*" in
+  *Server.Version*) echo "27.4.0" ;;
+  *Server.Arch*) echo "arm64" ;;
+  *) echo "27.4.0" ;;
+  esac
+  ;;
+build)
+  if [ "$FAKE_BUILD_FAIL" = "1" ]; then
+    echo "ERROR: failed to solve: pip install . failed: exit code 1" >&2
+    exit 1
+  fi
+  ;;
+run)
+  case "$FAKE_RUN" in
+  ok) echo "hello-skill: ok"; exit 0 ;;
+  exit7) echo "demo failing" >&2; exit 7 ;;
+  long) exec sleep 5 ;;
+  daemon125) echo "docker: Error response from daemon: failed to create task for container" >&2; exit 125 ;;
+  esac
+  ;;
+kill|rm) : ;;
+esac
+exit 0
+`, callLog)
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := filepath.Join(binDir, "tryfirst-stub")
+	if err := os.WriteFile(stub, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TRYFIRST_STUB_BIN", stub)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return callLog
+}
+
+func readLog(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func soleReceipt(t *testing.T, reportDir string) receipt.Receipt {
+	t.Helper()
+	entries, err := os.ReadDir(reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jsonPaths []string
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".json" {
+			jsonPaths = append(jsonPaths, filepath.Join(reportDir, entry.Name()))
+		}
+	}
+	if len(jsonPaths) != 1 {
+		t.Fatalf("report dir has %d JSON receipts (%v), want 1", len(jsonPaths), entries)
+	}
+	raw, err := os.ReadFile(jsonPaths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got receipt.Receipt
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := receipt.Verify(got); err != nil {
+		t.Fatalf("receipt does not verify: %v", err)
+	}
+	return got
+}
+
+func TestRunBuildFailureSealsFailsReceipt(t *testing.T) {
+	repo := nodeRepo(t)
+	reportDir := filepath.Join(t.TempDir(), "report")
+	callLog := fakeDockerOnPath(t)
+	t.Setenv("FAKE_BUILD_FAIL", "1")
+
+	code, stdout, stderr := captureOutput(t, func() int {
+		return Main([]string{"run", repo, "--report-dir", reportDir})
+	})
+	if code != 0 || stderr != "" {
+		t.Fatalf("run: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	if !strings.Contains(stdout, "fails · exit") {
+		t.Fatalf("verdict missing:\n%s", stdout)
+	}
+	got := soleReceipt(t, reportDir)
+	if got.Verdict != plan.VerdictFails || got.ExitCode == 0 || got.Stdout != "" {
+		t.Fatalf("receipt = %+v", got)
+	}
+	if !strings.Contains(got.Stderr, "ERROR: failed to solve") {
+		t.Fatalf("stderr missing build error: %q", got.Stderr)
+	}
+	calls := readLog(t, callLog)
+	if strings.Contains(calls, "run --rm") {
+		t.Fatalf("docker run must not start after a failed build:\n%s", calls)
+	}
+}
+
+func TestRunDockerExitCodeControls(t *testing.T) {
+	cases := []struct {
+		name     string
+		runMode  string
+		verdict  string
+		exitCode int
+	}{
+		{"runs", "ok", plan.VerdictRuns, 0},
+		{"fails-exit-7", "exit7", plan.VerdictFails, 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := nodeRepo(t)
+			reportDir := filepath.Join(t.TempDir(), "report")
+			fakeDockerOnPath(t)
+			t.Setenv("FAKE_RUN", tc.runMode)
+			code, _, stderr := captureOutput(t, func() int {
+				return Main([]string{"run", repo, "--report-dir", reportDir})
+			})
+			if code != 0 || stderr != "" {
+				t.Fatalf("run: code=%d stderr=%q", code, stderr)
+			}
+			got := soleReceipt(t, reportDir)
+			if got.Verdict != tc.verdict || got.ExitCode != tc.exitCode {
+				t.Fatalf("receipt = verdict %q exit %d, want %q/%d", got.Verdict, got.ExitCode, tc.verdict, tc.exitCode)
+			}
+		})
+	}
+}
+
+func TestRunDockerCLIFailureWritesNoReceipt(t *testing.T) {
+	repo := nodeRepo(t)
+	reportDir := filepath.Join(t.TempDir(), "report")
+	fakeDockerOnPath(t)
+	t.Setenv("FAKE_RUN", "daemon125")
+
+	code, _, stderr := captureOutput(t, func() int {
+		return Main([]string{"run", repo, "--report-dir", reportDir})
+	})
+	if code == 0 || !strings.Contains(stderr, "docker: Error response from daemon") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if _, err := os.Stat(reportDir); !os.IsNotExist(err) {
+		t.Fatalf("docker CLI failure must not write a receipt: %v", err)
+	}
+}
+
+func TestRunDockerUnreachableStillFailsClosed(t *testing.T) {
+	repo := nodeRepo(t)
+	reportDir := filepath.Join(t.TempDir(), "report")
+	binDir := t.TempDir()
+	script := "#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code, _, stderr := captureOutput(t, func() int {
+		return Main([]string{"run", repo, "--report-dir", reportDir})
+	})
+	if code != 1 || !strings.Contains(stderr, "cannot reach the Docker daemon") {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	if _, err := os.Stat(reportDir); !os.IsNotExist(err) {
+		t.Fatalf("daemon failure must not create a report dir: %v", err)
+	}
+}
+
+func TestRunTimeoutKillsContainerAndSealsReceipt(t *testing.T) {
+	repo := nodeRepo(t)
+	reportDir := filepath.Join(t.TempDir(), "report")
+	callLog := fakeDockerOnPath(t)
+	t.Setenv("FAKE_RUN", "long")
+
+	code, stdout, stderr := captureOutput(t, func() int {
+		return Main([]string{"run", repo, "--report-dir", reportDir, "--timeout", "200ms"})
+	})
+	if code != 0 || stderr != "" {
+		t.Fatalf("run: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	got := soleReceipt(t, reportDir)
+	if got.Verdict != plan.VerdictFails || got.ExitCode != 124 || !strings.Contains(got.Stderr, "demo exceeded 200ms and was killed") {
+		t.Fatalf("receipt = %+v", got)
+	}
+	calls := readLog(t, callLog)
+	for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("teardown missing %q:\n%s", want, calls)
+		}
+	}
+}
+
+func TestRunInterruptTearsDownAndWritesNoReceipt(t *testing.T) {
+	repo := nodeRepo(t)
+	reportDir := filepath.Join(t.TempDir(), "report")
+	callLog := fakeDockerOnPath(t)
+	t.Setenv("FAKE_RUN", "long")
+
+	interrupted := make(chan struct{})
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			maybe, _ := os.ReadFile(callLog)
+			if strings.Contains(string(maybe), "run --rm") {
+				_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+				close(interrupted)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	code, _, stderr := captureOutput(t, func() int {
+		return Main([]string{"run", repo, "--report-dir", reportDir})
+	})
+	select {
+	case <-interrupted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("docker run never started before the interrupt timeout")
+	}
+	if code == 0 {
+		t.Fatalf("an interrupted run must exit non-zero (stderr=%q)", stderr)
+	}
+	if _, err := os.Stat(reportDir); !os.IsNotExist(err) {
+		t.Fatalf("an interrupted run must not seal a receipt: %v", err)
+	}
+	calls := readLog(t, callLog)
+	for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("teardown missing %q:\n%s", want, calls)
+		}
+	}
+}
+
+func TestRunLocalSourcesGetDistinctReceiptStems(t *testing.T) {
+	root := t.TempDir()
+	first := filepath.Join(root, "a", "demo")
+	second := filepath.Join(root, "b", "demo")
+	for _, dir := range []string{first, second} {
+		writeFile(t, dir, "SKILL.md", "---\nname: prompt-only-skill\n---\n")
+	}
+	reportDir := filepath.Join(root, "report")
+	for _, repo := range []string{first, second} {
+		code, _, stderr := captureOutput(t, func() int {
+			return Main([]string{"run", repo, "--report-dir", reportDir})
+		})
+		if code != 0 || stderr != "" {
+			t.Fatalf("run %s: code=%d stderr=%q", repo, code, stderr)
+		}
+	}
+	entries, err := os.ReadDir(reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 6 {
+		t.Fatalf("expected two distinct receipt triples, got %d files", len(entries))
+	}
+	repos := map[string]bool{}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(reportDir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got receipt.Receipt
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := receipt.Verify(got); err != nil {
+			t.Fatalf("receipt %s does not verify: %v", entry.Name(), err)
+		}
+		repos[got.Plan.Repo] = true
+	}
+	if !repos[first] || !repos[second] {
+		t.Fatalf("both sources must keep their own receipt: %v", repos)
+	}
+}
+
+func TestEffectiveTimeoutBoundsLiveRunByGateLimit(t *testing.T) {
+	g, err := gate.New("http://127.0.0.1:1", "k", gate.DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := effectiveTimeout(180*time.Second, g); got != 90*time.Second {
+		t.Fatalf("live timeout = %s, want 90s", got)
+	}
+	if got := effectiveTimeout(30*time.Second, g); got != 30*time.Second {
+		t.Fatalf("shorter live timeout = %s, want 30s", got)
+	}
+	if got := effectiveTimeout(180*time.Second, nil); got != 180*time.Second {
+		t.Fatalf("stub timeout = %s, want 180s", got)
+	}
+}
+
+func TestRunLiveGateStopSealsCapHitReceipt(t *testing.T) {
+	repo := nodeRepo(t)
+	reportDir := filepath.Join(t.TempDir(), "report")
+	callLog := fakeDockerOnPath(t)
+	t.Setenv("FAKE_RUN", "long")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer upstream.Close()
+
+	old := gateFromEnvironment
+	gateFromEnvironment = func() (*gate.Gate, error) {
+		return gate.New(upstream.URL, "operator-key", gate.Limits{
+			MaxRequests: 20,
+			MaxTokens:   50_000,
+			TimeLimit:   150 * time.Millisecond,
+		})
+	}
+	defer func() { gateFromEnvironment = old }()
+
+	code, stdout, stderr := captureOutput(t, func() int {
+		return Main([]string{"run", repo, "--model", "live", "--timeout", "180s", "--report-dir", reportDir})
+	})
+	if code != 0 || stderr != "" {
+		t.Fatalf("run: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	got := soleReceipt(t, reportDir)
+	if !got.CapHit || got.ExitCode != 124 || got.Verdict != plan.VerdictFails {
+		t.Fatalf("receipt = cap_hit=%v exit=%d verdict=%q", got.CapHit, got.ExitCode, got.Verdict)
+	}
+	if got.Network != "gate" {
+		t.Fatalf("network = %q", got.Network)
+	}
+	if !strings.Contains(got.Stderr, "model gate cap/time limit stopped the demo") {
+		t.Fatalf("stderr missing gate note: %q", got.Stderr)
+	}
+	calls := readLog(t, callLog)
+	for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
+		if !strings.Contains(calls, want) {
+			t.Fatalf("teardown missing %q:\n%s", want, calls)
+		}
 	}
 }

@@ -20,6 +20,23 @@ import (
 // prune exactly its own residue.
 const ManagedLabel = "tryfirst.managed"
 
+// ErrRunStopped is a context cancel cause that marks a deliberate stop (for
+// example, a model-gate cap) as a stopped run (exit code 124) instead of an
+// interruption error.
+var ErrRunStopped = errors.New("run stopped")
+
+// BuildError is a non-zero image build, reported as a run outcome rather than a
+// tool failure so the CLI can seal it as a fails receipt.
+type BuildError struct {
+	Ref      string
+	ExitCode int
+	Stderr   string
+}
+
+func (e *BuildError) Error() string {
+	return fmt.Sprintf("docker build %s (exit %d): %s", e.Ref, e.ExitCode, e.Stderr)
+}
+
 // Mount is a bind mount from the host into the container.
 type Mount struct {
 	HostPath      string
@@ -116,7 +133,10 @@ func (s Session) Execute(ctx context.Context) (RunResult, error) {
 		DockerfilePath: filepath.Join(s.WorkDir, DockerfileFilename),
 		Labels:         labels,
 	}); err != nil {
-		return RunResult{}, err
+		if ctx.Err() != nil {
+			return RunResult{}, ctx.Err()
+		}
+		return buildFailureResult(err), nil
 	}
 	return s.Runner.RunContainer(ctx, RunSpec{
 		Name:    "tryfirst-" + s.RunID,
@@ -132,6 +152,20 @@ func (s Session) Execute(ctx context.Context) (RunResult, error) {
 		Timeout: s.Timeout,
 		Labels:  labels,
 	})
+}
+
+// buildFailureResult turns a failed image build into a fails run outcome:
+// non-zero exit code, no stdout, and the captured build error on stderr.
+func buildFailureResult(err error) RunResult {
+	result := RunResult{ExitCode: 1, Stderr: err.Error()}
+	var buildErr *BuildError
+	if errors.As(err, &buildErr) {
+		if buildErr.ExitCode > 0 {
+			result.ExitCode = buildErr.ExitCode
+		}
+		result.Stderr = buildErr.Stderr
+	}
+	return result
 }
 
 // ImageRef is the per-run image tag: tryfirst-run:<sha8>-<run id>.
@@ -201,13 +235,26 @@ func (d *DockerRunner) output(ctx context.Context, args ...string) (string, erro
 	return string(out), err
 }
 
-// BuildImage builds the per-run image from the rendered Dockerfile.
+// BuildImage builds the per-run image from the rendered Dockerfile. A non-zero
+// build is a *BuildError so the caller can record it as a fails outcome.
 func (d *DockerRunner) BuildImage(ctx context.Context, spec BuildSpec) error {
 	cmd := exec.CommandContext(ctx, d.bin(), d.buildArgs(spec)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("docker build %s: %v: %s", spec.Ref, err, lastLines(stderr.String(), 12))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		code := 1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+			code = exitErr.ExitCode()
+		}
+		text := strings.TrimSpace(stderr.String())
+		if text == "" {
+			text = err.Error()
+		}
+		return &BuildError{Ref: spec.Ref, ExitCode: code, Stderr: text}
 	}
 	return nil
 }
@@ -220,8 +267,9 @@ func (d *DockerRunner) buildArgs(spec BuildSpec) []string {
 	return append(args, spec.ContextDir)
 }
 
-// RunContainer runs the demo with --rm, so the container is gone when the
-// command returns. A timeout kills the container and reports exit code 124.
+// RunContainer runs the demo with --rm. A timeout kills the container and
+// reports exit code 124. An interrupted run or a docker CLI/daemon failure is
+// torn down by name and returned as an error, never as a repository verdict.
 func (d *DockerRunner) RunContainer(ctx context.Context, spec RunSpec) (RunResult, error) {
 	runCtx := ctx
 	var cancel context.CancelFunc
@@ -244,19 +292,61 @@ func (d *DockerRunner) RunContainer(ctx context.Context, spec RunSpec) (RunResul
 	if err == nil {
 		return result, nil
 	}
+	if ctx.Err() != nil {
+		d.teardownContainer(spec.Name)
+		if errors.Is(context.Cause(ctx), ErrRunStopped) {
+			result.ExitCode = 124
+			return result, nil
+		}
+		return result, fmt.Errorf("docker run %s interrupted: %w", spec.Name, ctx.Err())
+	}
 	if runCtx.Err() == context.DeadlineExceeded {
 		// Killing the CLI may leave the container running, so stop it by name.
-		_ = exec.Command(d.bin(), "kill", spec.Name).Run()
+		d.teardownContainer(spec.Name)
 		result.ExitCode = 124
 		result.TimedOut = true
 		return result, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		result.ExitCode = exitErr.ExitCode()
+		code := exitErr.ExitCode()
+		dockerStderr := stderr.String()
+		if code == 125 || code < 0 || hasDockerError(dockerStderr) {
+			// A killed CLI (code < 0) or a docker CLI/daemon error is a tool
+			// failure, not something the demo did. Clean up the container it
+			// may have created before reporting the error.
+			result.ExitCode = code
+			d.teardownContainer(spec.Name)
+			detail := strings.TrimSpace(dockerStderr)
+			if detail == "" {
+				detail = err.Error()
+			}
+			return result, fmt.Errorf("docker run %s failed (exit %d): %s", spec.Name, code, detail)
+		}
+		result.ExitCode = code
 		return result, nil
 	}
+	d.teardownContainer(spec.Name)
 	return result, err
+}
+
+// teardownContainer stops and removes a container by name. Errors are ignored:
+// the container may never have been created or may already be gone.
+func (d *DockerRunner) teardownContainer(name string) {
+	if name == "" {
+		return
+	}
+	_ = exec.Command(d.bin(), "kill", name).Run()
+	_ = exec.Command(d.bin(), "rm", "-f", name).Run()
+}
+
+func hasDockerError(stderr string) bool {
+	for _, rawLine := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(rawLine), "docker: ") {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *DockerRunner) runArgs(spec RunSpec) []string {
@@ -328,12 +418,4 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(lines, " | ")
 }

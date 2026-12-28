@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -67,15 +68,34 @@ func Main(args []string) int {
 	return 2
 }
 
-// Version reports the module version recorded by the Go toolchain.
+// buildVersion is the VERSION file value embedded by main, so a binary built
+// from a checkout reports the same version as the release tag.
+var buildVersion string
+
+// SetVersion records the embedded VERSION value.
+func SetVersion(v string) {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		buildVersion = strings.TrimPrefix(trimmed, "v")
+	}
+}
+
+// Version reports the embedded VERSION, falling back to the Go toolchain's
+// module version for installs without the VERSION file embedded.
 func Version() string {
+	if buildVersion != "" {
+		return buildVersion
+	}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		if v := info.Main.Version; v != "" && v != "(devel)" {
 			return strings.TrimPrefix(v, "v")
 		}
 	}
-	return "0.1.0"
+	return "0.2.0"
 }
+
+// gateFromEnvironment is the live-gate constructor; tests can replace it to
+// exercise short gate limits without waiting for the default 90 seconds.
+var gateFromEnvironment = gate.FromEnvironment
 
 func cmdPlan(args []string) int {
 	var repoArg, outPath string
@@ -213,7 +233,7 @@ func cmdRun(args []string) int {
 	var live *gate.Gate
 	if opts.model == plan.ModelLive {
 		var err error
-		live, err = gate.FromEnvironment()
+		live, err = gateFromEnvironment()
 		if err != nil {
 			return fail(err)
 		}
@@ -275,6 +295,8 @@ func cmdRun(args []string) int {
 	// The receipt records "gate" for live runs; docker needs "bridge".
 	dockerNetwork := "none"
 	var modelEnv map[string]string
+	runCtx := ctx
+	var gateStopped atomic.Bool
 	if live != nil {
 		if err := live.Start(); err != nil {
 			return fail(err)
@@ -283,11 +305,27 @@ func cmdRun(args []string) int {
 		modelEnv = sandbox.LiveModelEnv(gate.HostGatewayBase(live.Port()), live.Token())
 		rep.Network = "gate"
 		dockerNetwork = "bridge"
+
+		// A gate cap hit stops the run promptly instead of waiting for another
+		// request or the full --timeout. ErrRunStopped marks this as a run
+		// outcome (exit code 124), not a user abort.
+		var cancelRun context.CancelCauseFunc
+		runCtx, cancelRun = context.WithCancelCause(ctx)
+		defer cancelRun(nil)
+		go func() {
+			select {
+			case <-live.Done():
+				gateStopped.Store(true)
+				cancelRun(sandbox.ErrRunStopped)
+			case <-runCtx.Done():
+			}
+		}()
 	} else {
 		modelEnv = sandbox.StubModelEnv()
 	}
 	rep.Plan.ModelEnv = modelEnv
 
+	timeout := effectiveTimeout(opts.timeout, live)
 	session := sandbox.Session{
 		Runner:   runner,
 		Plan:     detected,
@@ -295,13 +333,30 @@ func cmdRun(args []string) int {
 		ImageRef: sandbox.ImageRef(ws.commit, rep.RunID),
 		ModelEnv: modelEnv,
 		Network:  dockerNetwork,
-		Timeout:  opts.timeout,
+		Timeout:  timeout,
 		RunID:    rep.RunID,
 		StubPath: stubPath,
 	}
-	result, err := session.Execute(ctx)
+	result, err := session.Execute(runCtx)
+	if live != nil {
+		// Close the small scheduling window between the gate closing Done and
+		// the watcher goroutine setting the flag.
+		select {
+		case <-live.Done():
+			gateStopped.Store(true)
+		default:
+		}
+	}
+	stoppedByGate := gateStopped.Load()
 	if err != nil {
-		return fail(err)
+		if !stoppedByGate {
+			return fail(err)
+		}
+		result = sandbox.RunResult{DurationMS: time.Since(started).Milliseconds()}
+	}
+	if stoppedByGate {
+		result.ExitCode = 124
+		result.TimedOut = false
 	}
 
 	rep.Stdout = result.Stdout
@@ -309,13 +364,21 @@ func cmdRun(args []string) int {
 	rep.DurationMS = result.DurationMS
 	if live != nil {
 		rep.ModelCalls = live.ModelCalls()
-		rep.CapHit = live.CapHit()
+		rep.CapHit = live.CapHit() || stoppedByGate
 		rep.Stderr = result.Stderr
+		if stoppedByGate {
+			note := "[tryfirst] model gate cap/time limit stopped the demo\n"
+			if strings.TrimSpace(rep.Stderr) == "" {
+				rep.Stderr = note
+			} else {
+				rep.Stderr = strings.TrimRight(rep.Stderr, "\n") + "\n" + note
+			}
+		}
 	} else {
 		rep.ModelCalls, rep.Stderr = sandbox.ParseStubStats(result.Stderr)
 	}
 	if result.TimedOut {
-		rep.Stderr = strings.TrimRight(rep.Stderr, "\n") + fmt.Sprintf("\n[tryfirst] demo exceeded %s and was killed\n", opts.timeout)
+		rep.Stderr = strings.TrimRight(rep.Stderr, "\n") + fmt.Sprintf("\n[tryfirst] demo exceeded %s and was killed\n", timeout)
 	}
 	if result.ExitCode == 0 {
 		rep.Verdict = plan.VerdictRuns
@@ -325,9 +388,20 @@ func cmdRun(args []string) int {
 	return persist(&rep, opts, ws)
 }
 
+// effectiveTimeout bounds a live sandbox run by the gate's time limit as well
+// as the user's --timeout, so a live run ends when the gate deadline expires.
+func effectiveTimeout(configured time.Duration, live *gate.Gate) time.Duration {
+	if live != nil {
+		if limit := live.Limits().TimeLimit; limit > 0 && limit < configured {
+			return limit
+		}
+	}
+	return configured
+}
+
 // persist writes the receipt and prints the human summary.
 func persist(rep *receipt.Receipt, opts runOptions, ws *workspace) int {
-	base := receipt.BaseName(ws.owner, ws.name, ws.commit)
+	base := receipt.RunStem(ws.owner, ws.name, ws.display, ws.commit, rep.RunID)
 	paths, err := receipt.Write(opts.reportDir, base, rep)
 	if err != nil {
 		return fail(err)
