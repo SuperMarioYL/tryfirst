@@ -262,6 +262,109 @@ func TestBaseName(t *testing.T) {
 	}
 }
 
+func TestWriteIsAtomicAndLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	first := sampleReceipt()
+	paths, err := receipt.Write(dir, "acme-demo-abc12345", &first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 3 {
+		t.Fatalf("entries = %v, err = %v", entries, err)
+	}
+	before := map[string][]byte{}
+	for _, path := range []string{paths.JSON, paths.HTML, paths.Log} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[path] = data
+	}
+
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if probe := filepath.Join(dir, "probe"); os.WriteFile(probe, []byte("x"), 0o644) == nil {
+		_ = os.Remove(probe)
+		t.Skip("directory permissions do not block writes in this environment")
+	}
+
+	second := sampleReceipt()
+	second.Stdout = "second run\n"
+	if _, err := receipt.Write(dir, "acme-demo-abc12345", &second); err == nil {
+		t.Fatal("write into a read-only report dir must fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("failed write left %d files behind: %v", len(entries), entries)
+	}
+	for path, want := range before {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("%s changed after a failed write", path)
+		}
+	}
+}
+
+func TestRunStemSeparatesSourcesAndRuns(t *testing.T) {
+	const commit = "abc12345"
+	github := receipt.RunStem("acme", "demo", "https://github.com/acme/demo", commit, "11111111")
+	gitlab := receipt.RunStem("acme", "demo", "https://gitlab.com/acme/demo", commit, "11111111")
+	if github == gitlab {
+		t.Fatalf("different git hosts share stem %q", github)
+	}
+	if !strings.HasPrefix(github, "acme-demo-") || !strings.HasSuffix(github, "-11111111") {
+		t.Fatalf("stem = %q", github)
+	}
+	if parts := strings.Split(github, "-"); len(parts) != 4 || len(parts[2]) != 8 {
+		t.Fatalf("stem must be owner-repo-ident8-runid, got %q", github)
+	}
+
+	dirA := receipt.RunStem("local", "demo", "/tmp/a/demo", "nogit", "11111111")
+	dirB := receipt.RunStem("local", "demo", "/tmp/b/demo", "nogit", "11111111")
+	if dirA == dirB {
+		t.Fatalf("same-basename local dirs share stem %q", dirA)
+	}
+	space := receipt.RunStem("local", "my repo", "/tmp/d/my repo", "nogit", "11111111")
+	dash := receipt.RunStem("local", "my-repo", "/tmp/d/my-repo", "nogit", "11111111")
+	if space == dash {
+		t.Fatalf("sanitize-colliding names share stem %q", space)
+	}
+	sameSourceOtherRun := receipt.RunStem("acme", "demo", "https://github.com/acme/demo", commit, "22222222")
+	if github == sameSourceOtherRun {
+		t.Fatal("two runs of one commit share a stem")
+	}
+	if receipt.IdentityHash("https://github.com/acme/demo", commit) != receipt.IdentityHash("https://github.com/acme/demo", commit) {
+		t.Fatal("identity hash is not stable")
+	}
+}
+
+func TestCanonicalSourceNormalizesRemoteAndLocal(t *testing.T) {
+	same := []string{
+		"https://github.com/acme/demo",
+		"https://github.com/acme/demo/",
+		"https://github.com/acme/demo.git",
+		"git@github.com:acme/demo.git",
+		"https://user:secret@github.com/acme/demo",
+	}
+	for _, raw := range same {
+		if got := receipt.CanonicalSource(raw); got != "github.com/acme/demo" {
+			t.Fatalf("CanonicalSource(%q) = %q", raw, got)
+		}
+	}
+	local := receipt.CanonicalSource("/tmp/a/../a/demo")
+	if local != filepath.Clean("/tmp/a/demo") {
+		t.Fatalf("local canonical source = %q", local)
+	}
+}
+
 func TestNoDemoReceipt(t *testing.T) {
 	dir := t.TempDir()
 	r := sampleReceipt()

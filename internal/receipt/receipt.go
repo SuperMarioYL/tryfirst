@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,7 +58,8 @@ type Paths struct {
 	Log  string
 }
 
-// BaseName is the receipt file stem: owner-repo-sha8.
+// BaseName is the legacy owner-repo-sha8 stem for callers without a source
+// identity or run id. New receipts use RunStem so two runs never collide.
 func BaseName(owner, repo, commit string) string {
 	sha := commit
 	if len(sha) > 8 {
@@ -65,6 +67,66 @@ func BaseName(owner, repo, commit string) string {
 	}
 	name := sanitize(owner) + "-" + sanitize(repo) + "-" + sanitize(sha)
 	return strings.Trim(name, "-")
+}
+
+// RunStem derives the per-run receipt file stem:
+// <owner>-<repo>-<ident8>-<run_id>. The identity hash covers the canonical
+// source and the resolved commit, so distinct directories, hosts and runs of
+// one commit never share a file.
+func RunStem(owner, repo, source, commit, runID string) string {
+	parts := []string{sanitize(owner), sanitize(repo), IdentityHash(source, commit)}
+	if id := sanitize(runID); id != "" {
+		parts = append(parts, id)
+	}
+	return strings.Trim(strings.Join(parts, "-"), "-")
+}
+
+// IdentityHash returns the 8-hex identity of a source and its resolved commit.
+func IdentityHash(source, commit string) string {
+	sum := sha256.Sum256([]byte(CanonicalSource(source) + "\x00" + commit))
+	return hex.EncodeToString(sum[:4])
+}
+
+// CanonicalSource normalizes a local directory to its cleaned absolute path
+// and a git URL to a host-including form without credentials, trailing slash
+// or .git suffix.
+func CanonicalSource(source string) string {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") || strings.HasPrefix(s, "git@") {
+		return canonicalRemote(s)
+	}
+	if abs, err := filepath.Abs(s); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(s)
+}
+
+func canonicalRemote(raw string) string {
+	if strings.HasPrefix(raw, "git@") {
+		rest := strings.TrimPrefix(raw, "git@")
+		if idx := strings.Index(rest, ":"); idx > 0 {
+			host := strings.ToLower(rest[:idx])
+			path := strings.Trim(strings.TrimSuffix(strings.Trim(rest[idx+1:], "/"), ".git"), "/")
+			if path == "" {
+				return host
+			}
+			return host + "/" + path
+		}
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return raw
+	}
+	host := strings.ToLower(parsed.Host)
+	path := strings.Trim(parsed.Path, "/")
+	path = strings.TrimSuffix(path, ".git")
+	if path == "" {
+		return host
+	}
+	return host + "/" + path
 }
 
 func sanitize(s string) string {
@@ -112,7 +174,10 @@ func Verify(r Receipt) error {
 }
 
 // Write persists the log artifact, seals the receipt, then writes the JSON and
-// the self-contained HTML report. Mutation is limited to Artifacts and Digest.
+// the self-contained HTML report. All three payloads are rendered and written
+// to temporary files first, then renamed into place together, so a failed
+// write never leaves a mismatched receipt triple or touches an earlier one.
+// Mutation is limited to Artifacts and Digest.
 func Write(dir, base string, r *Receipt) (Paths, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Paths{}, err
@@ -126,9 +191,6 @@ func Write(dir, base string, r *Receipt) (Paths, error) {
 	r.Stdout = truncateLog(r.Stdout)
 	r.Stderr = truncateLog(r.Stderr)
 	logBody := combinedLog(r.Stdout, r.Stderr, r.ModelMode)
-	if err := os.WriteFile(paths.Log, []byte(logBody), 0o644); err != nil {
-		return Paths{}, err
-	}
 	sum := sha256.Sum256([]byte(logBody))
 	r.Artifacts = []Artifact{{
 		Path:   filepath.Base(paths.Log),
@@ -143,17 +205,69 @@ func Write(dir, base string, r *Receipt) (Paths, error) {
 	if err != nil {
 		return Paths{}, err
 	}
-	if err := os.WriteFile(paths.JSON, append(encoded, '\n'), 0o644); err != nil {
-		return Paths{}, err
-	}
+	encoded = append(encoded, '\n')
 	html, err := RenderHTML(*r)
 	if err != nil {
 		return Paths{}, err
 	}
-	if err := os.WriteFile(paths.HTML, html, 0o644); err != nil {
-		return Paths{}, err
+
+	payloads := []struct {
+		path string
+		data []byte
+	}{
+		{paths.Log, []byte(logBody)},
+		{paths.JSON, encoded},
+		{paths.HTML, html},
+	}
+	temps := make([]string, len(payloads))
+	removeTemps := func() {
+		for _, tmp := range temps {
+			if tmp != "" {
+				_ = os.Remove(tmp)
+			}
+		}
+	}
+	for i, payload := range payloads {
+		tmp, err := writeTempFile(dir, payload.data)
+		if err != nil {
+			removeTemps()
+			return Paths{}, err
+		}
+		temps[i] = tmp
+	}
+	for i, payload := range payloads {
+		if err := os.Rename(temps[i], payload.path); err != nil {
+			removeTemps()
+			return Paths{}, err
+		}
+		temps[i] = ""
 	}
 	return paths, nil
+}
+
+// writeTempFile writes data to a uniquely named temporary file in dir with the
+// final receipt permissions, returning its path.
+func writeTempFile(dir string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, ".tryfirst-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 func combinedLog(stdout, stderr, modelMode string) string {
