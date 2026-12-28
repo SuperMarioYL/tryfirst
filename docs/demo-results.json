@@ -110,7 +110,7 @@
       "exit_code": 1,
       "stdout": "",
       "stderr": "tryfirst: cannot reach the Docker daemon (exit status 1); start Docker and retry\n",
-      "note": "Recorded to document the fail-closed behavior with no Docker daemon. No report directory was created or modified."
+      "note": "Recorded to document the fail-closed behavior with no Docker daemon. The existing report directory was left untouched and no new receipt was written."
     }
   ],
   "docker_run_recorded": false,
