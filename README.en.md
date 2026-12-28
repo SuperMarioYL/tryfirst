@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.1.0-2F81F7">
+  <img alt="version" src="https://img.shields.io/badge/version-0.2.0-2F81F7">
   <img alt="Go 1.24" src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go&amp;logoColor=white">
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-2EA44F">
   <img alt="requires Docker" src="https://img.shields.io/badge/requires-Docker-2496ED?logo=docker&amp;logoColor=white">
@@ -24,7 +24,7 @@ It answers one small question: **does this repository actually run, and what doe
 Go 1.24+ is required to install from source. `run` needs a running Docker daemon on your machine; `plan` does not.
 
 ```bash
-go install github.com/SuperMarioYL/tryfirst@v0.1.0
+go install github.com/SuperMarioYL/tryfirst@v0.2.0
 
 # 1. See how it intends to run the repo (no Docker needed)
 tryfirst plan https://github.com/<owner>/<skill-repo>
@@ -36,7 +36,7 @@ tryfirst run https://github.com/<owner>/<skill-repo>
 `<repo>` is either a git URL or a local directory. After `run`, read three lines:
 
 - `verdict:` — `runs`, `fails`, or `no_runnable_demo`
-- `receipt:` — `./tryfirst-report/<owner>-<repo>-<sha8>.json`
+- `receipt:` — `./tryfirst-report/<owner>-<repo>-<ident8>-<run_id>.json`
 - `report:` — the same stem as a single-file `.html` that opens offline
 
 `no_runnable_demo` is a normal result, not an error: the README has no executable quickstart, or `SKILL.md` is only a prompt. Detection explains why and still writes a receipt. Without Docker, `run` stops before creating a container and leaves nothing half-finished.
@@ -53,7 +53,7 @@ The recording uses a local sample repository, `./hello-skill`, whose `package.js
 ```text
 $ tryfirst plan ./hello-skill
 repo:     ./hello-skill
-commit:   744b7cce
+commit:   ad0961eb
 runtime:  node-22
 image:    node:22-slim
 install:  npm install
@@ -67,7 +67,7 @@ The same plan is available as JSON for scripts:
 ```json
 {
   "repo": "./hello-skill",
-  "commit": "744b7cce",
+  "commit": "ad0961eb",
   "runtime": "node-22",
   "base_image": "node:22-slim",
   "install": [
@@ -93,7 +93,7 @@ verdict:  no_runnable_demo
 reason:   no package.json, pyproject.toml, requirements.txt or README quickstart found; SKILL.md ("prompt-only-skill") declares no executable demo
 ```
 
-**What this demo does and does not cover:** the recording machine had no running Docker daemon (`docker info` failed), so no real `tryfirst run` was captured. `docs/demo.cast` contains the real `plan` output, the real Docker-unavailable error, and receipt fields explicitly labeled as a contract excerpt — not a completed sandbox run. On a machine with Docker, `run` prints the `verdict`, `receipt`, and `report` paths; these facts are recorded in [`docs/demo-results.json`](docs/demo-results.json).
+**What this demo does and does not cover:** the recording machine had no running Docker daemon (`docker info` failed), so no real in-container `tryfirst run` was captured. `docs/demo.cast` contains the real `version` and `plan` output, one real `no_runnable_demo` run (which writes the `<owner>-<repo>-<ident8>-<run_id>` receipt triple), the real Docker-unavailable error, and receipt fields explicitly labeled as a contract excerpt. On a machine with Docker, `run` prints the `verdict`, `receipt`, and `report` paths; these facts are recorded in [`docs/demo-results.json`](docs/demo-results.json).
 
 ## Why <img src="https://api.iconify.design/tabler/bulb.svg?color=%232F81F7&amp;width=20&amp;height=20" width="20" height="20" alt="">
 
@@ -128,21 +128,26 @@ The README fallback is a positive-evidence rule. The heading must qualify (quick
 - Derives runtime, base image, install commands, and demo command from `package.json`, `pyproject.toml`, `requirements.txt`, or a README quickstart section.
 - Every command carries provenance; `tryfirst plan <repo> --json --out plan.json` produces a plan that can feed a pipeline.
 - `SKILL.md` parsing is tolerant: missing frontmatter and unknown keys (`metadata`, `allowed-tools`, `version`, and so on) are not parse errors.
+- A leading UTF-8 BOM is stripped when repository files are read, so `package.json`, `pyproject.toml`, `README`, and `SKILL.md` detect identically with or without a BOM.
 - With nothing executable, it returns `no_runnable_demo` and a concrete reason, still with exit code 0.
 
 ### Throwaway sandbox (m2)
 
 - Renders a Dockerfile from the detected plan, builds a per-run image on a cached base, and runs the container with `--rm`.
 - An architecture-matched stub binary is mounted into the container and started before the demo; the demo's stdout and stderr are captured verbatim.
-- A timeout (180 seconds by default) kills the demo and is recorded in the receipt; `--network none` makes a demo that needs egress fail fast.
+- A timeout (180 seconds by default) kills the demo and is recorded in the receipt; `Ctrl-C` / `SIGTERM` stops and removes the container by name, then exits non-zero and writes no receipt.
+- A failed `docker build` (for example an unresolved dependency install) becomes a sealed `fails` receipt with the build error on stderr and no container started; Docker CLI/daemon failures themselves (exit code 125, a killed CLI, stderr prefixed `docker: `) exit non-zero as tool errors and write no receipt instead of posing as a repository `fails` verdict.
+- `--network none` makes a demo that needs egress fail fast.
 - On exit, the container, the per-run image, and the temporary checkout are removed; `docker ps -a` and the temp directory should hold nothing from the run.
-- Limits: a running Docker daemon is required; native Windows and rootless-Podman-only setups are outside v0.1.
+- Limits: a running Docker daemon is required; native Windows and rootless-Podman-only setups are outside v0.2.
 
 ### Receipt and report (m3)
 
 - Every run writes a `tryfirst/receipt@1` JSON: plan and provenance, verdict, exit code, duration, network mode, model-call counts, truncated logs, and artifact sha256 values.
+- Receipt files use the `<owner>-<repo>-<ident8>-<run_id>` stem: `ident8` hashes the canonical source (cleaned local absolute path or host-including remote URL) with the commit, and `run_id` differs per run, so same-named local directories, different hosts, and repeated runs never overwrite each other.
 - The receipt is sealed with a sha256 over canonical JSON (the `digest` field itself is excluded), so it can be recomputed offline.
 - The matching `.html` report references no external assets and opens without a network; the matching `.log` stores the combined output.
+- The JSON, HTML, and log are all rendered and written to temporary files first, then renamed into place together; a failed write leaves existing receipts untouched.
 - In stub mode, two runs of one commit share the `plan` block but differ in `run_id`, `started_at`, duration, and digest.
 - `--keep` preserves the cloned work directory for inspection; the default removes it.
 
@@ -150,7 +155,9 @@ The README fallback is a positive-evidence rule. The heading must qualify (quick
 
 - `--model live` requires both `TRYFIRST_UPSTREAM_BASE_URL` and `TRYFIRST_UPSTREAM_API_KEY`; if either is missing it fails before touching the repository, let alone starting a container.
 - The container sees only a per-run ephemeral token, never the upstream credential.
-- Hitting any cap — 20 requests, 50k tokens, or 90 seconds — returns 429 and records `cap_hit` in the receipt.
+- Hitting any cap — 20 requests, 50k tokens, or 90 seconds — records `cap_hit` immediately and stops the run: the container is killed, the receipt is sealed with `cap_hit: true` and exit code 124, and stderr notes that the model gate cap/time limit stopped the demo; later requests still return 429.
+- Streaming (SSE) responses count OpenAI final-chunk `usage` and Anthropic `message.usage` / `message_delta` tokens; when the upstream supplies no usage, tokens are derived from the buffered request body and streamed text, so the token cap and `model_calls` still apply.
+- The live sandbox timeout is `min(--timeout, 90s)`, so even `--timeout 180s` ends by 90 seconds; an upstream URL that already ends in `/v1` (or `/v1/`) gets the version prefix applied once, never `/v1/v1/...`.
 - `tryfirst gc` removes images labeled `tryfirst.managed` that are older than seven days; shared base images are untouched.
 
 ## Architecture
@@ -198,7 +205,7 @@ The receipt records what happened after the plan: `verdict`, `exit_code`, `durat
 
 Notes:
 
-- `run` writes `<report-dir>/<owner>-<repo>-<sha8>.{json,html,log}`.
+- `run` writes `<report-dir>/<owner>-<repo>-<ident8>-<run_id>.{json,html,log}`.
 - `plan` does not accept `--report-dir` and does not write a receipt; it only prints or saves the plan.
 - Offline or cross-compiled environments can point `TRYFIRST_STUB_BIN` at a prebuilt Linux stub or `TRYFIRST_STUB_SRC` at a source directory, so no Go toolchain is invoked at run time.
 - `tryfirst gc` takes no extra arguments; it only prunes Tryfirst-labeled images.
@@ -222,12 +229,14 @@ What is deliberately not sold: a hosted sandbox, a "try" button, or a per-token 
 
 ## Roadmap <img src="https://api.iconify.design/tabler/route.svg?color=%232F81F7&amp;width=20&amp;height=20" width="20" height="20" alt="">
 
-**v0.1.0 (current)** — the four milestones above: detect and plan, throwaway sandbox, receipt and report, live gate and gc.
+**v0.2.0 (current)** — fixes correctness and reliability edges on the four v0.1.0 milestones: live gate caps with streaming and time limits, the upstream `/v1` prefix, container interruption and Docker error handling, per-run receipt identity and atomic writes, build-failure receipts, and UTF-8 BOM handling.
 
-**Explicitly not in v0.1:**
+**v0.1.0** — detect and plan, throwaway sandbox, receipt and report, live gate and gc.
+
+**Explicitly not in v0.2:**
 
 - A hosted "try" button, web UI, or shareable public links (CLI plus a local HTML report only)
-- Executing prompt-only skills against a model (v0.1 reports them as `no_runnable_demo`)
+- Executing prompt-only skills against a model (they are reported as `no_runnable_demo`)
 - Accounts, quotas, billing, or a multi-tenant public sandbox
 - Adapters beyond `package.json`, `pyproject.toml`, `requirements.txt`, and README quickstarts
 - Native Windows and rootless-Podman-only setups
@@ -236,7 +245,7 @@ What is deliberately not sold: a hosted sandbox, a "try" button, or a per-token 
 - Isolation backends other than Docker (sandbox-exec, bwrap, and so on)
 - Telemetry of any kind
 
-**Later:** v0.2 scope is decided by real run data — the share of `no_runnable_demo` in the first 50 runs and the most common failure reasons. If most target repositories ship no runnable demo, that is a fact worth seeing, not a bug that more features can fix.
+**Later:** the next release's scope is decided by real run data — the share of `no_runnable_demo` in the first 50 runs and the most common failure reasons. If most target repositories ship no runnable demo, that is a fact worth seeing, not a bug that more features can fix.
 
 ## License
 

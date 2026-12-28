@@ -11,7 +11,7 @@
   "meta": {
     "visual_style": "neon-particle",
     "demo_source": "docs/demo-results.json",
-    "content_version": "0.1.0"
+    "content_version": "0.2.0"
   },
   "hero": {
     "eyebrow": {
@@ -151,8 +151,8 @@
           "en": "What it accepts, what it leaves"
         },
         "body": {
-          "zh": "输入是 git URL 或本地目录；检测读取 package.json、pyproject.toml、requirements.txt 或 README 快速开始段落。输出是 <report-dir>/<owner>-<repo>-<sha8>.{json,html,log}。run 需要运行中的 Docker daemon，plan 不需要；需要真实模型时，--model live 走宿主机侧网关。",
-          "en": "Inputs are a git URL or a local directory; detection reads package.json, pyproject.toml, requirements.txt or a README quickstart. Outputs are <report-dir>/<owner>-<repo>-<sha8>.{json,html,log}. run needs a working Docker daemon; plan does not. When a real model is required, --model live routes through a host-side gate."
+          "zh": "输入是 git URL 或本地目录；检测读取 package.json、pyproject.toml、requirements.txt 或 README 快速开始段落。输出是 <report-dir>/<owner>-<repo>-<ident8>-<run_id>.{json,html,log}。run 需要运行中的 Docker daemon，plan 不需要；需要真实模型时，--model live 走宿主机侧网关。",
+          "en": "Inputs are a git URL or a local directory; detection reads package.json, pyproject.toml, requirements.txt or a README quickstart. Outputs are <report-dir>/<owner>-<repo>-<ident8>-<run_id>.{json,html,log}. run needs a working Docker daemon; plan does not. When a real model is required, --model live routes through a host-side gate."
         },
         "image": {
           "light": "/assets/integrations-light.svg",
@@ -189,7 +189,7 @@
           "zh": "从源码安装需要 Go 1.24+。run 依赖本机运行中的 Docker daemon；plan 完全离线，不需要 Docker。离线或交叉编译环境可以用 TRYFIRST_STUB_BIN 指向预编译的 Linux stub。",
           "en": "Installing from source needs Go 1.24+. run depends on a running local Docker daemon; plan is entirely offline and needs no Docker. Offline or cross-compiled environments can point TRYFIRST_STUB_BIN at a prebuilt Linux stub."
         },
-        "code": "go install github.com/SuperMarioYL/tryfirst@v0.1.0"
+        "code": "go install github.com/SuperMarioYL/tryfirst@v0.2.0"
       },
       {
         "title": {
@@ -241,7 +241,7 @@
         "image": "/assets/demo-plan-light.svg",
         "imageDark": "/assets/demo-plan-dark.svg",
         "command": "tryfirst plan ./hello-skill",
-        "output": "repo:     ./hello-skill\ncommit:   744b7cce\nruntime:  node-22\nimage:    node:22-slim\ninstall:  npm install\ndemo:     npm run start\nevidence: package.json:scripts.start\nverdict:  plan_only"
+        "output": "repo:     ./hello-skill\ncommit:   ad0961eb\nruntime:  node-22\nimage:    node:22-slim\ninstall:  npm install\ndemo:     npm run start\nevidence: package.json:scripts.start\nverdict:  plan_only"
       },
       {
         "label": {
@@ -274,7 +274,7 @@
           "zh": "从源码安装",
           "en": "Install from source"
         },
-        "code": "go install github.com/SuperMarioYL/tryfirst@v0.1.0"
+        "code": "go install github.com/SuperMarioYL/tryfirst@v0.2.0"
       },
       {
         "title": {
@@ -295,7 +295,7 @@
           "zh": "run 打印的三行",
           "en": "The three lines run prints"
         },
-        "code": "# what run prints after a container run\nverdict:  runs | fails | no_runnable_demo\nreceipt:  ./tryfirst-report/<owner>-<repo>-<sha8>.json\nreport:   ./tryfirst-report/<owner>-<repo>-<sha8>.html"
+        "code": "# what run prints after a container run\nverdict:  runs | fails | no_runnable_demo\nreceipt:  ./tryfirst-report/<owner>-<repo>-<ident8>-<run_id>.json\nreport:   ./tryfirst-report/<owner>-<repo>-<ident8>-<run_id>.html"
       }
     ]
   },
@@ -305,16 +305,16 @@
       "en": "The demo on this page contains real plan output and the Docker-unavailable error only. No end-to-end sandbox run was recorded, because the recording machine had no Docker daemon."
     },
     {
-      "zh": "run 需要运行中的 Docker daemon，plan 不需要。原生 Windows 和仅有 rootless Podman 的环境不在 v0.1 支持范围内。",
-      "en": "run needs a running Docker daemon; plan does not. Native Windows and rootless-Podman-only setups are outside v0.1."
+      "zh": "run 需要运行中的 Docker daemon，plan 不需要。原生 Windows 和仅有 rootless Podman 的环境不在 v0.2 支持范围内。",
+      "en": "run needs a running Docker daemon; plan does not. Native Windows and rootless-Podman-only setups are outside v0.2."
     },
     {
       "zh": "stub 模式下 model_mode 记录为 stub：凭据证明的是请求接线与输出形状，不是模型回答质量。",
       "en": "In stub mode model_mode is stub: the receipt proves request wiring and output shape, not answer quality."
     },
     {
-      "zh": "纯提示词 skill 会被报告为 no_runnable_demo；v0.1 不把它们送进模型执行。",
-      "en": "Prompt-only skills are reported as no_runnable_demo; v0.1 does not execute them against a model."
+      "zh": "纯提示词 skill 会被报告为 no_runnable_demo；v0.2 不把它们送进模型执行。",
+      "en": "Prompt-only skills are reported as no_runnable_demo; v0.2 does not execute them against a model."
     },
     {
       "zh": "没有托管「试试」按钮、Web UI、可分享链接、账号或任何遥测——CLI 加本地 HTML 报告就是全部界面。",
@@ -345,5 +345,5 @@
       "en": "Open-source CLI · MIT · runs on your machine"
     }
   },
-  "content_version": "0.1.0"
+  "content_version": "0.2.0"
 }

@@ -1,11 +1,11 @@
 {
   "schema": "tryfirst/demo-results@1",
-  "recorded_at": "2026-11-25",
+  "recorded_at": "2026-12-29",
   "tool": {
     "name": "tryfirst",
-    "version": "0.1.0",
-    "source_commit": "740a803",
-    "version_note": "The binary was built with `go build -o /tmp/tryfirst .` from the working tree; `tryfirst version` reports the Go toolchain pseudo-version until a tagged release build."
+    "version": "0.2.0",
+    "source_commit": "879771f",
+    "version_note": "The binary was built with `go build -o /tmp/tryfirst-v020 .` from the v0.2.0 tree; VERSION is embedded so `tryfirst version` reports 0.2.0."
   },
   "environment": {
     "os": "darwin",
@@ -23,7 +23,7 @@
         "index.js": "const greeting = process.env.OPENAI_BASE_URL ? \"model stub reachable\" : \"no model upstream\";\nconsole.log(\"hello-skill: \" + greeting);\n",
         "README.md": "# hello-skill\n\nA tiny agent skill used to demonstrate what Tryfirst detects.\n\n## Quick Start\n\n```bash\nnpm install\nnpm run start\n```\n"
       },
-      "git_commit": "744b7cce"
+      "git_commit": "ad0961eb"
     },
     "prompt_only_repo": {
       "path": "./prompt-only-skill",
@@ -34,20 +34,30 @@
   },
   "commands": [
     {
-      "cwd": "/tmp/tryfirst-demo-run",
+      "cwd": "/tmp/tryfirst-demo-v020",
       "argv": [
-        "/tmp/tryfirst",
+        "/tmp/tryfirst-v020",
+        "version"
+      ],
+      "exit_code": 0,
+      "stdout": "0.2.0\n",
+      "stderr": ""
+    },
+    {
+      "cwd": "/tmp/tryfirst-demo-v020",
+      "argv": [
+        "/tmp/tryfirst-v020",
         "plan",
         "./hello-skill"
       ],
       "exit_code": 0,
-      "stdout": "repo:     ./hello-skill\ncommit:   744b7cce\nruntime:  node-22\nimage:    node:22-slim\ninstall:  npm install\ndemo:     npm run start\nevidence: package.json:scripts.start\nverdict:  plan_only\n",
+      "stdout": "repo:     ./hello-skill\ncommit:   ad0961eb\nruntime:  node-22\nimage:    node:22-slim\ninstall:  npm install\ndemo:     npm run start\nevidence: package.json:scripts.start\nverdict:  plan_only\n",
       "stderr": ""
     },
     {
-      "cwd": "/tmp/tryfirst-demo-run",
+      "cwd": "/tmp/tryfirst-demo-v020",
       "argv": [
-        "/tmp/tryfirst",
+        "/tmp/tryfirst-v020",
         "plan",
         "./hello-skill",
         "--json",
@@ -55,13 +65,13 @@
         "plan.json"
       ],
       "exit_code": 0,
-      "stdout": "{\n  \"repo\": \"./hello-skill\",\n  \"commit\": \"744b7cce\",\n  \"runtime\": \"node-22\",\n  \"base_image\": \"node:22-slim\",\n  \"install\": [\n    \"npm install\"\n  ],\n  \"demo_command\": [\n    \"npm\",\n    \"run\",\n    \"start\"\n  ],\n  \"evidence\": \"package.json:scripts.start\"\n}\n",
+      "stdout": "{\n  \"repo\": \"./hello-skill\",\n  \"commit\": \"ad0961eb\",\n  \"runtime\": \"node-22\",\n  \"base_image\": \"node:22-slim\",\n  \"install\": [\n    \"npm install\"\n  ],\n  \"demo_command\": [\n    \"npm\",\n    \"run\",\n    \"start\"\n  ],\n  \"evidence\": \"package.json:scripts.start\"\n}\n",
       "stderr": ""
     },
     {
-      "cwd": "/tmp/tryfirst-demo-run",
+      "cwd": "/tmp/tryfirst-demo-v020",
       "argv": [
-        "/tmp/tryfirst",
+        "/tmp/tryfirst-v020",
         "plan",
         "./prompt-only-skill"
       ],
@@ -70,9 +80,28 @@
       "stderr": ""
     },
     {
-      "cwd": "/tmp/tryfirst-demo-run",
+      "cwd": "/tmp/tryfirst-demo-v020",
       "argv": [
-        "/tmp/tryfirst",
+        "/tmp/tryfirst-v020",
+        "run",
+        "./prompt-only-skill",
+        "--report-dir",
+        "report"
+      ],
+      "exit_code": 0,
+      "stdout": "verdict: no_runnable_demo\nreason:  no package.json, pyproject.toml, requirements.txt or README quickstart found; SKILL.md (\"prompt-only-skill\") declares no executable demo\nreceipt: report/local-prompt-only-skill-93c58248-2ebb8e7c.json\n",
+      "stderr": "",
+      "artifacts": [
+        "report/local-prompt-only-skill-93c58248-2ebb8e7c.json",
+        "report/local-prompt-only-skill-93c58248-2ebb8e7c.html",
+        "report/local-prompt-only-skill-93c58248-2ebb8e7c.log"
+      ],
+      "note": "A real no_runnable_demo run: the receipt triple is written with the per-run stem <owner>-<repo>-<ident8>-<run_id> without touching Docker."
+    },
+    {
+      "cwd": "/tmp/tryfirst-demo-v020",
+      "argv": [
+        "/tmp/tryfirst-v020",
         "run",
         "./hello-skill",
         "--report-dir",
@@ -81,14 +110,15 @@
       "exit_code": 1,
       "stdout": "",
       "stderr": "tryfirst: cannot reach the Docker daemon (exit status 1); start Docker and retry\n",
-      "note": "Recorded to document the fail-closed behavior with no Docker daemon. No report directory was created."
+      "note": "Recorded to document the fail-closed behavior with no Docker daemon. No report directory was created or modified."
     }
   ],
   "docker_run_recorded": false,
-  "docker_run_note": "A real `tryfirst run` could not be recorded because the Docker daemon was not running on the recording machine. The cast therefore contains the real `plan` output, the real Docker-unavailable error, and the documented receipt contract labeled as such. The README does not claim a recorded end-to-end run.",
+  "docker_run_note": "A real `tryfirst run` of the Node demo could not be recorded because the Docker daemon was not running on the recording machine. The cast therefore contains the real `plan` output, the real `no_runnable_demo` run and receipt path, the real Docker-unavailable error, and the documented receipt contract labeled as such. The README does not claim a recorded end-to-end container run.",
   "receipt_shape": {
     "schema": "tryfirst/receipt@1",
     "source": "internal/receipt/receipt.go",
+    "file_stem": "<owner>-<repo>-<ident8>-<run_id>",
     "excerpt": {
       "schema": "tryfirst/receipt@1",
       "run_id": "<8 hex chars>",
@@ -120,7 +150,7 @@
       "stderr": "<captured demo stderr>",
       "artifacts": [
         {
-          "path": "<base>.log",
+          "path": "<owner>-<repo>-<ident8>-<run_id>.log",
           "sha256": "<sha256>",
           "bytes": 0
         }
@@ -130,6 +160,7 @@
         "prompt_tokens": 0,
         "completion_tokens": 0
       },
+      "cap_hit": false,
       "digest": "<sha256 over canonical JSON minus this field>"
     },
     "verification": "receipt.Receipt.Verify recomputes the sha256 over canonical compact JSON with digest emptied; receipt_test.go covers a passing and a tampered digest."
@@ -141,7 +172,7 @@
     },
     {
       "command": "tryfirst plan ./hello-skill",
-      "output": "repo:     ./hello-skill\ncommit:   744b7cce\nruntime:  node-22\nimage:    node:22-slim\ninstall:  npm install\ndemo:     npm run start\nevidence: package.json:scripts.start\nverdict:  plan_only"
+      "output": "repo:     ./hello-skill\ncommit:   ad0961eb\nruntime:  node-22\nimage:    node:22-slim\ninstall:  npm install\ndemo:     npm run start\nevidence: package.json:scripts.start\nverdict:  plan_only"
     },
     {
       "command": "tryfirst run ./hello-skill --report-dir report",
