@@ -3,6 +3,7 @@ package detect_test
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -525,6 +526,78 @@ func TestDetectReadmePathAndEnvPrefixedInvocations(t *testing.T) {
 				t.Fatalf("expected %q to be runnable, got %q", tc.block, p.NoDemoReason)
 			}
 			equalStrings(t, "demo", p.DemoCommand, []string{"sh", "-lc", tc.block})
+		})
+	}
+}
+
+const utf8BOM = "\xef\xbb\xbf"
+
+// Regression: a manifest saved with a leading UTF-8 BOM must parse exactly like
+// the same bytes without the BOM.
+func TestDetectPackageJSONWithBOM(t *testing.T) {
+	body := `{"scripts":{"start":"node server.js"}}`
+	control := mustDetect(t, map[string]string{"package.json": body})
+	got := mustDetect(t, map[string]string{"package.json": utf8BOM + body})
+
+	if !got.Runnable() {
+		t.Fatalf("expected a runnable plan, got no_demo_reason %q", got.NoDemoReason)
+	}
+	if got.Runtime != "node-22" || got.BaseImage != "node:22-slim" {
+		t.Fatalf("runtime/base = %q/%q", got.Runtime, got.BaseImage)
+	}
+	equalStrings(t, "install", got.Install, []string{"npm install"})
+	equalStrings(t, "demo", got.DemoCommand, []string{"npm", "run", "start"})
+	if got.Evidence != "package.json:scripts.start" {
+		t.Fatalf("evidence = %q", got.Evidence)
+	}
+	if got.NoDemoReason != "" {
+		t.Fatalf("no_demo_reason = %q", got.NoDemoReason)
+	}
+	if !reflect.DeepEqual(got, control) {
+		t.Fatalf("BOM changed the plan:\n got: %+v\nwant: %+v", got, control)
+	}
+}
+
+// Regression: the same BOM-vs-no-BOM equivalence holds for pyproject.toml, a
+// README quickstart block and SKILL.md frontmatter.
+func TestDetectStripsLeadingUTF8BOM(t *testing.T) {
+	cases := []struct {
+		name  string
+		files map[string]string
+	}{
+		{
+			name: "pyproject.toml",
+			files: map[string]string{
+				"pyproject.toml": "[project]\nname = \"hello\"\n\n[project.scripts]\nhello = \"hello:main\"\n",
+			},
+		},
+		{
+			name: "readme quickstart",
+			files: map[string]string{
+				"README.md": "## Quick Start\n\n```bash\npython demo.py\n```\n",
+			},
+		},
+		{
+			name: "skill frontmatter",
+			files: map[string]string{
+				"SKILL.md": "---\nname: bom-skill\ndescription: test\n---\n\n# Skill\n",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			control := mustDetect(t, tc.files)
+			withBOM := make(map[string]string, len(tc.files))
+			for name, body := range tc.files {
+				withBOM[name] = utf8BOM + body
+			}
+			got := mustDetect(t, withBOM)
+			if !reflect.DeepEqual(got, control) {
+				t.Fatalf("BOM changed the plan:\n got: %+v\nwant: %+v", got, control)
+			}
+			if tc.name == "skill frontmatter" && !strings.Contains(got.NoDemoReason, "bom-skill") {
+				t.Fatalf("SKILL.md frontmatter name lost: reason = %q", got.NoDemoReason)
+			}
 		})
 	}
 }

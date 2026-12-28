@@ -4,6 +4,7 @@
 package detect
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -285,7 +286,10 @@ func readOptional(path string) ([]byte, bool, error) {
 		}
 		return nil, false, err
 	}
-	return data, true, nil
+	// Manifests and READMEs are sometimes saved with a leading UTF-8 BOM, which
+	// JSON and TOML parsers reject. Normalize every repository file here so
+	// package.json, pyproject.toml, SKILL.md and README share one rule.
+	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}), true, nil
 }
 
 func readFirst(dir string, names ...string) (string, error) {
