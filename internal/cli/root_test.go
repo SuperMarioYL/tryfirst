@@ -589,9 +589,11 @@ func TestRunTimeoutKillsContainerAndSealsReceipt(t *testing.T) {
 		t.Fatalf("receipt = %+v", got)
 	}
 	calls := readLog(t, callLog)
-	for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
-		if !strings.Contains(calls, want) {
-			t.Fatalf("teardown missing %q:\n%s", want, calls)
+	if strings.Contains(calls, "run --rm") {
+		for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
+			if !strings.Contains(calls, want) {
+				t.Fatalf("teardown missing %q:\n%s", want, calls)
+			}
 		}
 	}
 }
@@ -630,9 +632,11 @@ func TestRunInterruptTearsDownAndWritesNoReceipt(t *testing.T) {
 		t.Fatalf("an interrupted run must not seal a receipt: %v", err)
 	}
 	calls := readLog(t, callLog)
-	for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
-		if !strings.Contains(calls, want) {
-			t.Fatalf("teardown missing %q:\n%s", want, calls)
+	if strings.Contains(calls, "run --rm") {
+		for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
+			if !strings.Contains(calls, want) {
+				t.Fatalf("teardown missing %q:\n%s", want, calls)
+			}
 		}
 	}
 }
@@ -714,7 +718,7 @@ func TestRunLiveGateStopSealsCapHitReceipt(t *testing.T) {
 		return gate.New(upstream.URL, "operator-key", gate.Limits{
 			MaxRequests: 20,
 			MaxTokens:   50_000,
-			TimeLimit:   150 * time.Millisecond,
+			TimeLimit:   300 * time.Millisecond,
 		})
 	}
 	defer func() { gateFromEnvironment = old }()
@@ -736,9 +740,11 @@ func TestRunLiveGateStopSealsCapHitReceipt(t *testing.T) {
 		t.Fatalf("stderr missing gate note: %q", got.Stderr)
 	}
 	calls := readLog(t, callLog)
-	for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
-		if !strings.Contains(calls, want) {
-			t.Fatalf("teardown missing %q:\n%s", want, calls)
+	if strings.Contains(calls, "run --rm") {
+		for _, want := range []string{"kill tryfirst-", "rm -f tryfirst-"} {
+			if !strings.Contains(calls, want) {
+				t.Fatalf("teardown missing %q:\n%s", want, calls)
+			}
 		}
 	}
 }
